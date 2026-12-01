@@ -48,6 +48,10 @@ extern "C" bool hakios_vgpu3d_host_owns(uint32_t sid);
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
 extern "C" void scion_splash_end(void);    /* the boot screen (splash=1) is over with the first frame */
+extern "C" int hakios_p1271462_present_enter(unsigned abi);
+extern "C" void hakios_p1271462_present_exit(void);
+extern "C" unsigned hakios_p1271462_present_phase(void);
+extern "C" void hakios_p1271462_present_cancelled(void);
 extern "C" void hakios_display_power(int on);   /* GenericARMPE.cpp (patch 1517) */
 extern "C" int hakios_panel_brightness(int level);       /* drivers/display/panel/hakios.backlight.cpp: 0 if a panel driver took it, else ENODEV */
 extern "C" void hakios_backlight_publish(IOService * display);  /* the same: AppleARMBacklight, with boot-arg backlight= */
@@ -2322,6 +2326,19 @@ IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 	((IOMobileFramebuffer *) self)->presenter();
 }
 
+/* Lease the complete presenter transaction, including fallback and
+ * detach. A closed admission gate retains queued swaps and references. */
+extern "C" unsigned hakios_p1271462_xnu_api(void){return 1462;}
+class P1462PresentLease {
+    bool held;
+public:
+    P1462PresentLease():held(hakios_p1271462_present_enter(hakios_p1271462_xnu_api())!=0){}
+    ~P1462PresentLease(){if(held)hakios_p1271462_present_exit();}
+    bool allowed() const{return held;}
+private:
+    P1462PresentLease(const P1462PresentLease &);
+    P1462PresentLease &operator=(const P1462PresentLease &);
+};
 void
 IOMobileFramebuffer::presenter(void)
 {
@@ -2346,9 +2363,14 @@ IOMobileFramebuffer::presenter(void)
 				clock_interval_to_deadline(FLIP_POLL_US, NSEC_PER_USEC, &deadline);
 				if (IOLockSleepDeadline(fSwapLock, fSwap, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fSwapsWaiting == 0) {
 					IOLockUnlock(fSwapLock);
-					IOLockLock(fLock);              /* (as show() holds it about the scan-out's state) */
-					(void) scanPoll();
-					IOLockUnlock(fLock);
+                    {
+                        P1462PresentLease lease;
+                        if(lease.allowed()){
+                            IOLockLock(fLock);
+                            (void)scanPoll();
+                            IOLockUnlock(fLock);
+                        }else IOSleep(50);
+                    }
 					IOLockLock(fSwapLock);
 				}
 				continue;
@@ -2373,13 +2395,58 @@ IOMobileFramebuffer::presenter(void)
 				if (reused) {
 					fStatSettleReused++;
 				} else {
-					settle(swap, surfaces);
+                    P1462PresentLease lease;
+                    if(lease.allowed())settle(swap, surfaces);
 				}
 				unsettled = false;
 				IOLockLock(fSwapLock);
 			}
 		}
 		IOLockUnlock(fSwapLock);
+        /* No dequeue, reference release, scanout or copy fallback during
+         * sleep. Poll only with queued work, outside both framebuffer
+         * locks. Queue-full cancellation keeps its existing semantics. */
+        P1462PresentLease lease;
+        if(!lease.allowed()){
+            /* Once the sleep guard has proved the last accepted frame
+             * drained, retire only the oldest UNsubmitted queued swap.
+             * Its queue references are independent of fZcFront/Pending;
+             * do not call scanTaken, scanDrop, or touch the active buffer.
+             * markShown has the existing 'shown OR never will be' ABI.
+             * During prepare/restore/fault, retain the queue instead. */
+            MiniIOSurface * cancelled[SWAP_LAYERS]={NULL};
+            uint8_t cancelledUse=0;
+            uint32_t cancelledID=0;
+            bool retired=false;
+            if(hakios_p1271462_present_phase()==2){
+                IOLockLock(fSwapLock);
+                if(fSwapsWaiting && hakios_p1271462_present_phase()==2){
+                    unsigned slot=fSwapFirst;
+                    cancelledID=swapWord(fSwap[slot],SWAP_ID);
+                    memcpy(cancelled,fSwapSurfaces[slot],sizeof(cancelled));
+                    cancelledUse=fSwapInUse[slot];
+                    memset(fSwapSurfaces[slot],0,sizeof(fSwapSurfaces[slot]));
+                    fSwapInUse[slot]=0;
+                    fSwapFirst=(slot+1)%SWAP_QUEUE;
+                    fSwapsWaiting--;
+                    fStatLost++;fFpsLost++;
+                    IOLockWakeup(fSwapLock,&fSwapsWaiting,true);
+                    retired=true;
+                }
+                IOLockUnlock(fSwapLock);
+            }
+            if(retired){
+                for(unsigned layer=0;layer<SWAP_LAYERS;layer++){
+                    if(cancelled[layer]){
+                        if(cancelledUse&(1u<<layer))MiniIOSurfaceUse(cancelled[layer],-1);
+                        MiniIOSurfaceDrop(cancelled[layer]);
+                    }
+                }
+                hakios_p1271462_present_cancelled();
+                markShown(cancelledID);
+            }else IOSleep(50);
+            continue;
+        }
 		/* the frame before is done with now, settled or not */
 		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
@@ -2693,7 +2760,10 @@ IOMobileFramebuffer::scanEnd(void)
 	if (!scanLatch()) {
 		return false;
 	}
-	hakios_scanout_flip(fScanTarget);
+    if(hakios_scanout_flip(fScanTarget)!=0){
+        scanDrop("the display controller refused the flip");
+        return false;
+    }
 	fScanPending = fScanTarget;
 	fPlaneAsked = true;                     /* (the flip takes fb_planes' lower window away) */
 	fPlanePending = NO_BUFFER;
